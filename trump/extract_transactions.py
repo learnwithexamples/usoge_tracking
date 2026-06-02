@@ -102,6 +102,74 @@ def ocr_cell(img_np, x0, y0, x1, y1, scale, psm=7):
     return text.strip()
 
 
+def ocr_date_cell(img_np, x0, y0, x1, y1, scale):
+    """
+    OCR the date cell by cropping only the bottom portion of the cell,
+    where the date text is always positioned (right-aligned, near bottom).
+    Uses a numeric whitelist for cleaner results.
+    """
+    px0 = max(0, int(x0 * scale) - 4)
+    py0 = int(y0 * scale)  # do NOT expand top — avoids including column header
+    px1 = min(img_np.shape[1], int(x1 * scale) + 4)
+    py1 = min(img_np.shape[0], int(y1 * scale) + 15)  # slight bottom expansion
+    cell_gray = cv2.cvtColor(img_np[py0:py1, px0:px1], cv2.COLOR_RGB2GRAY)
+    if cell_gray.size == 0:
+        return ""
+    # Date text sits at ~58-70% from top.  Try progressively larger bottom crops
+    # until a valid date pattern is found (small crops work for page 1 small rows,
+    # larger fractions are needed for page 2-3 taller rows).
+    h = cell_gray.shape[0]
+    for frac in (0.47, 0.55, 0.65, 1.0):
+        bottom_px = max(50, int(h * frac))
+        bottom = cell_gray[-bottom_px:, :]
+        _, binary = cv2.threshold(bottom, 150, 255, cv2.THRESH_BINARY)
+        padded = cv2.copyMakeBorder(binary, 8, 8, 8, 8, cv2.BORDER_CONSTANT, value=255)
+        text = pytesseract.image_to_string(
+            Image.fromarray(padded),
+            config="--psm 7 --oem 3 -c tessedit_char_whitelist=0123456789/"
+        ).strip()
+        m = re.search(r'\d{1,2}/\d{1,2}/\d{4}', text)
+        if m:
+            return m.group()
+    return ""
+
+
+# Characters in raw PDF date text that indicate font encoding garbling
+_DATE_GARBLE_MARKERS = ["l", "G", ">!J", ">D", "()", "\u2022", "~", "r.", "J/", "/J", '"', "C."]
+
+
+def _date_raw_is_garbled(raw):
+    """Return True if raw date text shows font-encoding garbling."""
+    if not raw.strip():
+        return True
+    if all(c in ' ,.;-' for c in raw.strip()):
+        return True  # all-punctuation = garbled
+    return any(m in raw for m in _DATE_GARBLE_MARKERS)
+
+
+def clean_description(text):
+    """Clean up OCR artefacts common in PSM=11 description output."""
+    # Remove lines that are just noise (underscores, dashes, equals)
+    lines = text.splitlines()
+    cleaned_lines = []
+    for line in lines:
+        stripped = line.strip()
+        # Skip lines that are purely decoration / noise
+        if not stripped:
+            continue
+        if re.match(r'^[_\-=,\.\s]+$', stripped):
+            continue
+        cleaned_lines.append(stripped)
+    result = ' '.join(cleaned_lines)
+    # Fix common OCR substitutions in this font
+    result = result.replace(' %', '%')   # extra space before %
+    result = re.sub(r'\bOue\b', 'Due', result)   # O misread as D
+    result = re.sub(r'\bCue\b', 'Due', result)   # C misread as D
+    result = re.sub(r'\bSELT\b', 'BELT', result) # S misread as B
+    result = re.sub(r'\bSERT\b', 'BERT', result)
+    return result.strip()
+
+
 def get_page_text_by_row(page_fitz_obj, col_x0, col_x1, row_ys):
     """
     Extract raw PDF text spans for a column area, grouped into rows
@@ -183,6 +251,16 @@ def clean_date(text):
       '~'                → '0'  (tilde used for digit 0)
     """
     text = text.strip()
+    # Handle multi-line raw text — try each line, return the first that cleans
+    # to a valid date; if none does, continue with the first non-empty line.
+    if '\n' in text:
+        lines = [l.strip() for l in text.split('\n') if l.strip()]
+        for line in lines:
+            result = clean_date(line)
+            if re.match(r'\d{1,2}/\d{1,2}/\d{4}$', result):
+                return result
+        text = lines[0] if lines else text
+
     # Strip leading noise
     text = re.sub(r'^[\-\.\s\'\"]+', '', text)
 
@@ -193,9 +271,13 @@ def clean_date(text):
     text = text.replace('\u2022', '0') # bullet → 0
     text = text.replace('~', '0')      # tilde → 0
     text = text.replace('r.', '6')     # garbled 6 (e.g. '2r.' → '26')
+    text = text.replace('C.', '6')     # 'C.' → 6 (e.g. '202C.' → '2026')
+    text = text.replace('c.', '6')     # lowercase variant
+    text = re.sub(r'20>(\d)', r'202\1', text)  # '20>6' → '2026'
     text = text.replace('l', '1')      # lowercase L → 1
     text = text.replace('G', '6')      # uppercase G → 6
     text = text.replace("'", '6')      # apostrophe → 6 (end of year)
+    text = text.replace('"', '6')      # double-quote → 6 (same encoding)
     text = text.replace(' ', '')       # remove spaces
 
     # Fix digits stuck together without slash: '2123no26' → hard to fix, leave
@@ -214,6 +296,16 @@ def clean_date(text):
     text = re.sub(r'/20\d[\.\,]6$', '/2026', text)
     text = re.sub(r'/20\d6$', '/2026', text)  # like '2016' → '2026'
     text = re.sub(r'/2016$', '/2026', text)
+
+    # Fix missing first slash: '214/2026' → '2/14/2026', '216/2026' → '2/16/2026'
+    m2 = re.match(r'^(\d)(\d{1,2})/(\d{4})$', text)
+    if m2:
+        text = f"{m2.group(1)}/{m2.group(2)}/{m2.group(3)}"
+
+    # Fix missing second slash: '1/262026' → '1/26/2026', '2/42026' → '2/4/2026'
+    m3 = re.match(r'^(\d{1,2})/(\d{1,2})(\d{4})$', text)
+    if m3:
+        text = f"{m3.group(1)}/{m3.group(2)}/{m3.group(3)}"
 
     # Extract clean M/D/YYYY pattern
     m = re.search(r'(\d{1,2})/(\d{1,2})/(\d{4})', text)
@@ -313,10 +405,12 @@ def extract_page_rows(pdf_fitz, pdf_plumber, page_idx, global_row_start):
     # ── 3. Extract structured columns from raw PDF text ──────────────────────
     # Amount and Date are legible in the garbled PDF text (just need light fixup).
     # Type is OCR'd. Notification checkmark appears as a dash '-' in raw text.
-    date_texts = get_page_text_by_row(
-        pdf_fitz[page_idx],
-        COL_X["date_left"], COL_X["date_right"], data_ys
-    )
+    # Dates use pdfplumber to preserve multi-line spans (better for clean_date).
+    page_plumb_obj = pdf_plumber.pages[page_idx]
+    date_texts = [
+        (page_plumb_obj.crop((COL_X["date_left"], data_ys[i], COL_X["date_right"], data_ys[i+1])).extract_text() or "").strip()
+        for i in range(len(data_ys) - 1)
+    ]
     amt_texts = get_page_text_by_row(
         pdf_fitz[page_idx],
         COL_X["amt_left"], COL_X["amt_right"], data_ys
@@ -339,26 +433,33 @@ def extract_page_rows(pdf_fitz, pdf_plumber, page_idx, global_row_start):
         row_num = global_row_start + i
         print(f"  Row {row_num} y=[{row_top:.1f}–{row_bot:.1f}]", end=" ")
 
-        # Description (OCR — font encoding garbled in PDF)
-        desc = ocr_cell(img_np,
+        # Description (OCR with PSM=11 sparse-text for better results in tall cells)
+        desc = clean_description(ocr_cell(img_np,
                         COL_X["desc_left"], row_top,
-                        COL_X["desc_right"], row_bot, SCALE, psm=7)
+                        COL_X["desc_right"], row_bot, SCALE, psm=11))
 
         # Type — use raw PDF text only (OCR gives garbage for this font-encoded column)
         ttype = clean_type(type_texts[i])
 
-        # Date — from raw PDF text; fall back to OCR if not cleanly parsed
-        date = clean_date(date_texts[i])
-        if not re.match(r'\d{1,2}/\d{1,2}/\d{4}$', date):
-            # Try OCR as fallback
-            date_ocr = clean_date(ocr_cell(img_np,
-                                           COL_X["date_left"], row_top,
-                                           COL_X["date_right"], row_bot, SCALE, psm=7))
-            if re.match(r'\d{1,2}/\d{1,2}/\d{4}$', date_ocr):
-                date = date_ocr
+        # Date — strategy: trust clean raw text; use OCR for garbled raw text
+        raw_date_text = date_texts[i]
+        cleaned_raw = clean_date(raw_date_text)
+        raw_valid = bool(re.match(r'\d{1,2}/\d{1,2}/\d{4}$', cleaned_raw))
+
+        if not _date_raw_is_garbled(raw_date_text) and raw_valid:
+            # Raw text is clean — use it directly (preserves month/day accuracy)
+            date = cleaned_raw
+        else:
+            # Raw is garbled — try OCR on the bottom portion of the cell
+            ocr_d = ocr_date_cell(img_np,
+                                  COL_X["date_left"], row_top,
+                                  COL_X["date_right"], row_bot, SCALE)
+            if re.match(r'\d{1,2}/\d{1,2}/\d{4}$', ocr_d):
+                date = ocr_d
+            elif raw_valid:
+                date = cleaned_raw  # OCR failed; fall back to cleaned raw
             else:
-                # Keep whichever looks more like a date
-                date = date if date else date_ocr
+                date = cleaned_raw  # best effort
 
         # Notification — '-' in raw text means checked; empty means not checked
         raw_notif = notif_texts[i].strip()
