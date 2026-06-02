@@ -147,6 +147,14 @@ def _date_raw_is_garbled(raw):
     return any(m in raw for m in _DATE_GARBLE_MARKERS)
 
 
+_SCALE_HIRES = 7   # high-resolution scale for description OCR on short rows
+
+
+def _desc_quality(text):
+    """Count uppercase words of 3+ letters — a proxy for readable bond-description text."""
+    return len(re.findall(r'\b[A-Z]{3,}\b', text))
+
+
 def clean_description(text):
     """Clean up OCR artefacts common in PSM=11 description output."""
     # Remove lines that are just noise (underscores, dashes, equals)
@@ -167,6 +175,9 @@ def clean_description(text):
     result = re.sub(r'\bCue\b', 'Due', result)   # C misread as D
     result = re.sub(r'\bSELT\b', 'BELT', result) # S misread as B
     result = re.sub(r'\bSERT\b', 'BERT', result)
+    # Strip cell-border artefacts that OCR picks up as characters
+    result = re.sub(r'^[\|\s_]+', '', result)   # leading | or _ from left/top border
+    result = re.sub(r'[\|_\s]+$', '', result)   # trailing | or _ from right/bottom border
     return result.strip()
 
 
@@ -368,6 +379,10 @@ def extract_page_rows(pdf_fitz, pdf_plumber, page_idx, global_row_start):
     mat = fitz.Matrix(SCALE, SCALE)
     pix = page_fitz.get_pixmap(matrix=mat)
     img_np = np.array(Image.frombytes("RGB", [pix.width, pix.height], pix.samples))
+    # High-res render for description OCR (short rows need more pixels)
+    mat_hi = fitz.Matrix(_SCALE_HIRES, _SCALE_HIRES)
+    pix_hi = page_fitz.get_pixmap(matrix=mat_hi)
+    img_np_hi = np.array(Image.frombytes("RGB", [pix_hi.width, pix_hi.height], pix_hi.samples))
 
     # ── 2. Find row boundaries via horizontal lines ───────────────────────────
     page_plumb = pdf_plumber.pages[page_idx]
@@ -433,10 +448,17 @@ def extract_page_rows(pdf_fitz, pdf_plumber, page_idx, global_row_start):
         row_num = global_row_start + i
         print(f"  Row {row_num} y=[{row_top:.1f}–{row_bot:.1f}]", end=" ")
 
-        # Description (OCR with PSM=11 sparse-text for better results in tall cells)
+        # Description — try SCALE=5 first; fall back to SCALE=7 for short rows
+        # where low resolution causes OCR to produce garbage (< 3 uppercase words).
         desc = clean_description(ocr_cell(img_np,
                         COL_X["desc_left"], row_top,
                         COL_X["desc_right"], row_bot, SCALE, psm=11))
+        if _desc_quality(desc) < 3:
+            desc_hi = clean_description(ocr_cell(img_np_hi,
+                            COL_X["desc_left"], row_top,
+                            COL_X["desc_right"], row_bot, _SCALE_HIRES, psm=11))
+            if _desc_quality(desc_hi) > _desc_quality(desc):
+                desc = desc_hi
 
         # Type — use raw PDF text only (OCR gives garbage for this font-encoded column)
         ttype = clean_type(type_texts[i])
